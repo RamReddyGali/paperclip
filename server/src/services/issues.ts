@@ -4194,6 +4194,7 @@ type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
 };
 type IssueBlockerAttentionActivePathRow = {
   issueId: string | null;
+  agentId: string;
 };
 type IssueBlockerAttentionAgentRow = {
   id: string;
@@ -4210,6 +4211,7 @@ export type PreloadedBlockerAttentionFacts = {
   }[];
   activeWakes?: readonly {
     companyId: string;
+    agentId: string;
     status: string;
     runId: string | null;
     payloadIssueId?: string | null;
@@ -5081,7 +5083,7 @@ async function readIssueBlockerAttentionBatch(
             if (row.runId !== null && !preloadedLiveRunIdSet.has(row.runId)) return [];
             const payloadIssueId = row.payloadIssueId ?? null;
             if (!payloadIssueId || !nodeIdSet.has(payloadIssueId)) return [];
-            return [{ issueId: payloadIssueId }];
+            return [{ issueId: payloadIssueId, agentId: row.agentId }];
           }),
         )
       : (async () => {
@@ -5093,6 +5095,7 @@ async function readIssueBlockerAttentionBatch(
                   issueId: sql<
                     string | null
                   >`${agentWakeupRequests.payload} ->> 'issueId'`,
+                  agentId: agentWakeupRequests.agentId,
                 })
                 .from(agentWakeupRequests)
                 .leftJoin(
@@ -5291,8 +5294,12 @@ async function readIssueBlockerAttentionBatch(
     const issueId = issueIdByExecutionRunId.get(row.id);
     if (issueId) activeIssueIds.add(issueId);
   }
+  const pendingWorkTargets: Array<{ issueId: string; agentId: string }> = [];
+  const pendingWorkAgentIds = new Set<string>();
   for (const row of activeWakeRows) {
-    if (row.issueId) activeIssueIds.add(row.issueId);
+    if (!row.issueId) continue;
+    pendingWorkTargets.push({ issueId: row.issueId, agentId: row.agentId });
+    pendingWorkAgentIds.add(row.agentId);
   }
 
   // A wake run for a node may be queued behind the agent's other work before
@@ -5317,7 +5324,7 @@ async function readIssueBlockerAttentionBatch(
       ));
     for (const row of runRows) {
       for (const id of new Set([row.issueId, row.provenanceIssueId])) {
-        if (id && evidenceNodes.get(id)?.assigneeAgentId === row.agentId) activeIssueIds.add(id);
+        if (id && evidenceNodes.get(id)?.assigneeAgentId === row.agentId) pendingWorkTargets.push({ issueId: id, agentId: row.agentId });
       }
     }
   }
@@ -5456,19 +5463,31 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  // Unblock owners need not be assignees in the tree; load the ones the
-  // assignee read above did not cover.
-  const unloadedAgentIds = [...new Set(agentUnblockOwnerByIssueId.values())].filter((id) => !agentIds.has(id));
-  for (const chunk of chunkList(unloadedAgentIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-    agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-      .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
+  // Wake targets and unblock owners need not be assignees in the tree; load
+  // the ones the assignee read above did not cover.
+  const unloadedAgentIds = [...new Set([...pendingWorkAgentIds, ...agentUnblockOwnerByIssueId.values()])]
+    .filter((id) => !agentIds.has(id));
+  if (preloaded?.agents !== undefined) {
+    const unloadedAgentIdSet = new Set(unloadedAgentIds);
+    agentRows.push(...preloaded.agents.filter(
+      (row) => row.companyId === companyId && unloadedAgentIdSet.has(row.id),
+    ));
+  } else {
+    for (const chunk of chunkList(unloadedAgentIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+      agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+        .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
+    }
   }
   const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
+  const agentCanRun = (agentId: string) => {
+    const agent = agentsById.get(agentId);
+    return agent?.companyId === companyId && BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(agent.status);
+  };
+  for (const target of pendingWorkTargets) {
+    if (agentCanRun(target.agentId)) activeIssueIds.add(target.issueId);
+  }
   for (const [issueId, ownerAgentId] of agentUnblockOwnerByIssueId) {
-    const owner = agentsById.get(ownerAgentId);
-    if (owner?.companyId === companyId && BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(owner.status)) {
-      explicitWaitingIssueIds.add(issueId);
-    }
+    if (agentCanRun(ownerAgentId)) explicitWaitingIssueIds.add(issueId);
   }
 
   type PathClassification = {
