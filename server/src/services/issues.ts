@@ -341,6 +341,7 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
@@ -4200,6 +4201,7 @@ type IssueBlockerAttentionAgentRow = {
   id: string;
   companyId: string;
   status: string;
+  runtimeConfig: Record<string, unknown>;
 };
 
 export type PreloadedBlockerAttentionFacts = {
@@ -5281,7 +5283,7 @@ async function readIssueBlockerAttentionBatch(
           for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
             out.push(
               ...(await dbOrTx
-                .select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+                .select({ id: agents.id, companyId: agents.companyId, status: agents.status, runtimeConfig: agents.runtimeConfig })
                 .from(agents)
                 .where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk)))),
             );
@@ -5474,7 +5476,7 @@ async function readIssueBlockerAttentionBatch(
     ));
   } else {
     for (const chunk of chunkList(unloadedAgentIds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-      agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
+      agentRows.push(...await dbOrTx.select({ id: agents.id, companyId: agents.companyId, status: agents.status, runtimeConfig: agents.runtimeConfig })
         .from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk))));
     }
   }
@@ -5487,7 +5489,8 @@ async function readIssueBlockerAttentionBatch(
     if (agentCanRun(target.agentId)) activeIssueIds.add(target.issueId);
   }
   for (const [issueId, ownerAgentId] of agentUnblockOwnerByIssueId) {
-    if (agentCanRun(ownerAgentId)) explicitWaitingIssueIds.add(issueId);
+    const owner = agentsById.get(ownerAgentId);
+    if (agentCanRun(ownerAgentId) && owner && isHeartbeatWakeOnDemandEnabled(owner)) explicitWaitingIssueIds.add(issueId);
   }
 
   type PathClassification = {
