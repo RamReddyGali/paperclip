@@ -28,7 +28,7 @@ import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
-import { isAiAuthenticationBlocked } from "../ai-auth-failure.js";
+import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import {
   CLAUDE_CODE_VERSION_FAILURE,
   describeClaudeCodeVersionFailure,
@@ -226,7 +226,8 @@ import { rehomeStrandedLegacyWorkspaceTasks } from "./legacy-workspace-rehome.js
 import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
 import {
   collectDispositionRepairSourceState,
-  readDispositionRepairDurableWaitingState,
+  readActiveRecoveryReadinessBatch,
+  resolveDispositionRepairDurableWaitingState,
   dispositionRepairIssueFields,
   dispositionRepairDelayMs,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
@@ -234,6 +235,7 @@ import {
 import {
   createActiveRunWatchdog,
   WatchdogDecisionApplicationError,
+  type BuildRunOutputSilencesOptions,
   type RunOutputSilenceSummary,
   type WatchdogDecisionActor,
 } from "../../modules/active-run-watchdog/index.js";
@@ -628,7 +630,8 @@ function assignedWorkSweepOwnsFailedRun(
     && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
     && canContinueRecoveryRunAutomatically({ status: latestRun.status, errorCode: latestRun.errorCode, error: latestRun.error,
       retryOfRunId: latestRun.retryOfRunId ?? null, scheduledRetryReason: latestRun.scheduledRetryReason ?? null,
-      contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson }));
+      contextSnapshot: latestRun.contextSnapshot as Record<string, unknown> | null, runnerProfileJson: latestRun.runnerProfileJson,
+      resultJson: latestRun.resultJson }));
 }
 
 function isTerminalIssueRun(latestRun: LatestIssueRun) {
@@ -849,7 +852,7 @@ export function classifyContinuationFailure(
       errorCode,
     };
   }
-  if (isAiAuthenticationBlocked(latestRun) || isProviderQuotaActionRequired(latestRun)
+  if (isProviderAccessActionRequired(latestRun) || isProviderQuotaActionRequired(latestRun)
       || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
     return {
       kind: "non_retryable",
@@ -2669,8 +2672,9 @@ export function recoveryService(
       | "createdAt"
     >>,
     now = new Date(),
+    options?: BuildRunOutputSilencesOptions,
   ): Promise<RunOutputSilenceSummary[]> {
-    return watchdog.buildRunOutputSilences(runs, now);
+    return watchdog.buildRunOutputSilences(runs, now, options);
   }
 
   async function appendRecoveryRunEvent(
@@ -3781,44 +3785,40 @@ export function recoveryService(
       .then((rows) => rows[0] ?? null);
   }
 
-  async function sourceHasNewPathOutsideRecoveryAction(
+  type ActiveRecoveryRowDisposition =
+    | { kind: "skip" }
+    | { kind: "ignore" }
+    | { kind: "terminal" }
+    | {
+        kind: "reconcile";
+        wakePolicy: Record<string, unknown>;
+        wakePolicyType: string | null;
+      };
+
+  function classifyActiveRecoveryRow(
     action: typeof issueRecoveryActions.$inferSelect,
-  ) {
-    const [run, wake] = await Promise.all([
-      db
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, action.companyId),
-            inArray(heartbeatRuns.status, [
-              ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
-            ]),
-            sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${action.sourceIssueId}`,
-            sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'recoveryActionId', '') <> ${action.id}`,
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
-      db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(
-          and(
-            eq(agentWakeupRequests.companyId, action.companyId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "claimed",
-              "deferred_issue_execution",
-            ]),
-            sql`coalesce(${agentWakeupRequests.payload} ->> 'issueId', ${agentWakeupRequests.payload} ->> 'taskId') = ${action.sourceIssueId}`,
-            sql`coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> ${action.id}`,
-          ),
-        )
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
-    ]);
-    return Boolean(run || wake);
+    issueStatus: string,
+  ): ActiveRecoveryRowDisposition {
+    if (action.cause === OWNER_UNPROVABLE_CAUSE) return { kind: "skip" };
+    if (issueStatus === "done" || issueStatus === "cancelled") return { kind: "terminal" };
+    const wakePolicy = parseObject(action.wakePolicy);
+    const wakePolicyType = readNonEmptyString(wakePolicy.type);
+    if (
+      wakePolicyType !== "bounded_recovery_owner" &&
+      wakePolicyType !== "bounded_owner_disposition_repair" &&
+      action.ownerType !== "board"
+    ) {
+      return { kind: "ignore" };
+    }
+    if (
+      requiresExecutionReconciliation(action.cause) ||
+      isNativeWorkspaceExportRepairCause(action.cause) ||
+      action.cause === "native_workspace_finalization_owner_unverified" ||
+      action.cause === "native_workspace_sync_out_unsafe_archive"
+    ) {
+      return { kind: "skip" };
+    }
+    return { kind: "reconcile", wakePolicy, wakePolicyType };
   }
 
   async function reconcileActiveRecoveryActions(opts?: { companyId?: string }) {
@@ -3845,8 +3845,23 @@ export function recoveryService(
           eq(issues.companyId, issueRecoveryActions.companyId),
         ),
       )
-      .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      .where(and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         opts?.companyId ? eq(issueRecoveryActions.companyId, opts.companyId) : undefined));
+
+    const classifiedRows = rows.map((row) => ({
+      ...row,
+      disposition: classifyActiveRecoveryRow(row.action, row.issue.status),
+    }));
+    const readinessByActionId = await readActiveRecoveryReadinessBatch(
+      db,
+      classifiedRows
+        .filter((row) => row.disposition.kind === "reconcile")
+        .map(({ action, issue }) => ({
+          actionId: action.id,
+          companyId: action.companyId,
+          issueId: issue.id,
+        })),
+    );
 
     let sourceBlockRetryAt: number | null = null;
     const result = {
@@ -3856,9 +3871,7 @@ export function recoveryService(
       skipped: 0,
       issueIds: [] as string[],
     };
-    for (const { action, issue } of rows) {
-      // Only the board's stop confirmation, or the resource's own release, settles this request:
-      // the reserved resource stays reserved however the task ends.
+    for (const { action, issue, disposition } of classifiedRows) {
       if (action.cause === OWNER_UNPROVABLE_CAUSE) {
         result.skipped += 1;
         continue;
@@ -3867,7 +3880,7 @@ export function recoveryService(
         result.skipped += 1;
         continue;
       }
-      if (issue.status === "done" || issue.status === "cancelled") {
+      if (disposition.kind === "terminal") {
         const systemRecoveryState = readNonEmptyString(
           parseObject(parseObject(action.evidence).systemRecovery).state,
         );
@@ -3890,35 +3903,24 @@ export function recoveryService(
         }
         continue;
       }
-
-      const wakePolicy = parseObject(action.wakePolicy);
-      const wakePolicyType = readNonEmptyString(wakePolicy.type);
-      if (
-        wakePolicyType !== "bounded_recovery_owner" &&
-        wakePolicyType !== "bounded_owner_disposition_repair" &&
-        action.ownerType !== "board"
-      ) {
+      if (disposition.kind === "ignore") {
         continue;
       }
-
-      // A queued comment or healthy child cannot establish what the stopped
-      // provider already did. Only execution reconciliation can clear this hold.
-      if (requiresExecutionReconciliation(action.cause)
-        || isNativeWorkspaceExportRepairCause(action.cause)
-        || action.cause === "native_workspace_finalization_owner_unverified"
-        || action.cause === "native_workspace_sync_out_unsafe_archive") {
-        // A queued wake or healthy child does not export this accepted result.
-        // Only its native finalizer or an explicit board disposition can settle it.
+      if (disposition.kind === "skip") {
         result.skipped += 1;
         continue;
       }
 
-      const [sourceState, healthyChildren, hasNewSourcePath] =
-        await Promise.all([
-          readDispositionRepairDurableWaitingState(db, { issue }),
-          healthyOpenChildIssues(issue),
-          sourceHasNewPathOutsideRecoveryAction(action),
-        ]);
+      const { wakePolicy, wakePolicyType } = disposition;
+      const readiness = readinessByActionId.get(action.id);
+      if (!readiness) {
+        throw new Error(`recovery: missing batched readiness state for action ${action.id}`);
+      }
+      const sourceState = resolveDispositionRepairDurableWaitingState(issue, readiness);
+      const healthyChildren = readiness.hasOpenChild
+        ? await healthyOpenChildIssues(issue)
+        : [];
+      const hasNewSourcePath = readiness.hasNewSourcePath;
       const durablePathRestored =
         action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
       if (
@@ -4583,6 +4585,8 @@ export function recoveryService(
           contextSnapshot: (input.latestRun?.contextSnapshot ?? null) as Record<string, unknown> | null,
           runnerProfileJson: input.latestRun?.runnerProfileJson,
           executionRecovery: (parseObject(input.latestRun?.resultJson).executionRecovery ?? null) as StrandedHoldRun["executionRecovery"],
+          providerFailure: parseObject(input.latestRun?.resultJson).providerFailure,
+          configurationIncomplete: parseObject(input.latestRun?.resultJson).configurationIncomplete,
         }),
       recoveryOwner:
         recoveryAction.ownerAgentId && recoveryOwner
@@ -6804,13 +6808,14 @@ export function recoveryService(
             actorType: "system",
             actorId: "issue_graph_liveness_backstop",
             agentId,
-            runId: opts?.runId ?? null,
+            runId: wake.id,
             action: "issue.blockers_resolved_wake_emitted",
             entityType: "issue",
             entityId: candidate.id,
             details: {
               source,
               wakeupRunId: wake.id,
+              ...(opts?.runId ? { triggerRunId: opts.runId } : {}),
               idempotencyKey,
               resolvedBlockerIssueId,
               blockerIssueIds: readiness.blockerIssueIds,

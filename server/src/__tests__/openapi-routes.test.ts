@@ -106,6 +106,7 @@ const apiPrefixes: Record<string, string> = {
   "recent-tasks.ts": "/api",
   "summary-slots.ts": "/api",
   "status-cards.ts": "/api",
+  "records.ts": "/api",
   "tailscale-connections.ts": "/api",
   "responsibilities.ts": "/api",
   "responsibility-areas.ts": "/api",
@@ -440,6 +441,7 @@ describe("openapi routes", () => {
       ["/api/agent-setup-progress/{id}/checklist", "put"],
       ["/api/agent-setup-progress/{id}/items/{key}", "post"],
       ["/api/agent-setup-progress/{id}/finish", "post"],
+      ["/api/agent-setup-progress/{id}/oauth-client", "post"],
     ] as const) {
       const operation = spec.paths[path][method];
       expect(operation.security, `${method} ${path}`).toEqual([{ AgentSetupTokenAuth: [] }]);

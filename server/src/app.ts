@@ -118,6 +118,7 @@ import { builtInAgentRoutes } from "./routes/built-in-agents.js";
 import { folderRoutes } from "./routes/folders.js";
 import { summarySlotRoutes } from "./routes/summary-slots.js";
 import { statusCardRoutes } from "./routes/status-cards.js";
+import { recordRoutes } from "./routes/records.js";
 import { teamsCatalogRoutes } from "./routes/teams-catalog.js";
 import { agentRoutes } from "./routes/agents.js";
 import {
@@ -838,6 +839,7 @@ export async function createApp(
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db));
   api.use(statusCardRoutes(db));
+  api.use(recordRoutes(db, opts.storageService));
   api.use(teamsCatalogRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
@@ -1269,8 +1271,11 @@ export async function createApp(
         staticUi.use("/assets", retained.serve);
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
-      staticUi.get(["/", "/index.html"], (_req, res) => {
-        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist));
+      staticUi.get(["/", "/index.html"], (req, res) => {
+        res
+          .type("html")
+          .set("Cache-Control", "no-cache")
+          .send(readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
@@ -1302,7 +1307,7 @@ export async function createApp(
           .status(200)
           .set("Content-Type", "text/html")
           .set("Cache-Control", "no-cache")
-          .end(readBrandedStaticIndexHtml(uiDist));
+          .end(readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
       });
     } else {
       console.warn("[paperclip] UI dist not found; running in API-only mode");
@@ -1381,6 +1386,7 @@ export async function createApp(
       vite,
       uiRoot,
       brandHtml: applyUiBranding,
+      getPublicOrigin: liveAuthPublicBaseUrl,
     });
     const renderViteHtml = viteHtmlRenderer;
 
