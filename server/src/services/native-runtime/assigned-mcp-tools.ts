@@ -971,8 +971,12 @@ export async function createAssignedMcpTools(input: {
       }
       // The gateway normally throws provider errors. Keep a malformed or older
       // provider response from being reported as successful through PRP.
-      if (result.result && typeof result.result === "object" && "isError" in result.result && result.result.isError === true) {
-        throw toolReportedError(toolResultErrorDetails(result.result as Record<string, unknown>));
+      const toolResult = result.result;
+      if (toolResult && typeof toolResult === "object" && (
+        ("isError" in toolResult && toolResult.isError === true) ||
+        ("error" in toolResult && typeof toolResult.error === "string")
+      )) {
+        throw toolReportedError(toolResultErrorDetails(toolResult as Record<string, unknown>));
       }
       if (input.delivery === "on_demand" && result.result && typeof result.result === "object" && !Array.isArray(result.result)) {
         const response = result.result as Record<string, unknown>;
