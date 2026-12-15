@@ -1086,6 +1086,12 @@
       "localAsset": "/brands/apps/smartlead.png"
     },
     {
+      "slug": "sparkmaas",
+      "provider": "SparkMaaS",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/sparkmaas.svg"
+    },
+    {
       "slug": "speko",
       "provider": "Speko",
       "catalogVisible": true,
