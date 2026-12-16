@@ -1898,6 +1898,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
         endpoint.botExternalId!,
         {
           text: input.text,
+          ...(input.html ? { html: input.html } : {}),
           ...recipients,
           ...(attachments.length ? { attachments } : {}),
           headers: { "X-Paperclip-Publication-Id": pub.id },
