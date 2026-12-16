@@ -16948,8 +16948,8 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
-      const persistReviewActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId);
+      const persistUpdateActivityTransactionally =
+        enteringReviewRequested || enteringBlocked || Boolean(reviewInteractionId);
 
       const nextAssigneeAgentId =
         updateFields.assigneeAgentId === undefined
@@ -17436,11 +17436,11 @@ export function issueRoutes(
         }
         return true;
       };
-      const persistReviewTransitionActivity = async (
+      const persistTransactionalUpdateActivity = async (
         tx: Parameters<typeof svc.update>[2],
         updated: NonNullable<Awaited<ReturnType<typeof svc.update>>>,
       ) => {
-        if (!persistReviewActivityTransactionally) return;
+        if (!persistUpdateActivityTransactionally) return;
         const changes = updated.changes ?? {};
         const previous = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
@@ -17540,7 +17540,7 @@ export function issueRoutes(
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
         shouldRelayStop ||
-        persistReviewActivityTransactionally ||
+        persistUpdateActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
@@ -17619,7 +17619,7 @@ export function issueRoutes(
               );
             }
 
-            await persistReviewTransitionActivity(tx, updated);
+            await persistTransactionalUpdateActivity(tx, updated);
 
             return updated;
           });
@@ -17876,7 +17876,7 @@ export function issueRoutes(
           activeRecoveryAction: null,
         };
       }
-      if (!persistReviewActivityTransactionally)
+      if (!persistUpdateActivityTransactionally)
         await logActivity(db, {
           companyId: issue.companyId,
           actorType: actor.actorType,
