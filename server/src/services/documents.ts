@@ -4,10 +4,11 @@ import { notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
+import { documentRevisions, documents, issueAttachments, issueDocuments, issues } from "@paperclipai/db";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
 import { emitPlanCreatedAfterCommit } from "./product-telemetry.js";
@@ -231,15 +232,16 @@ export function documentService(db: Db) {
       return filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true));
     },
 
-    getIssueDocumentByKey: async (issueId: string, rawKey: string) => {
+    getIssueDocumentByKey: async (issueId: string, rawKey: string, options?: { includeAttachmentSource?: boolean }) => {
       const key = normalizeDocumentKey(rawKey);
       const row = await db
-        .select(issueDocumentSelect)
+        .select({ ...issueDocumentSelect, ...(options?.includeAttachmentSource ? { sourceAttachmentId: issueDocuments.sourceAttachmentId } : {}) })
         .from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
         .then((rows) => rows[0] ?? null);
-      return row ? mapIssueDocumentRow(row, true) : null;
+      return row ? { ...mapIssueDocumentRow(row, true),
+        ...(row.sourceAttachmentId ? { sourceAttachmentId: row.sourceAttachmentId } : {}) } : null;
     },
 
     /** Caller authorizes the task set first. One query reads only the requested key. */
@@ -329,6 +331,7 @@ export function documentService(db: Db) {
       createdByRunId?: string | null;
       sourceTrust?: typeof documents.$inferInsert.sourceTrust;
       lockedDocumentStrategy?: "conflict" | "create_new_document";
+      attachmentSource?: { id: string; assetId: string; companyId: string };
     }, options: { initialTaskCreation?: boolean } = {}) => {
       const key = normalizeDocumentKey(input.key);
       const issue = await db
@@ -345,10 +348,16 @@ export function documentService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!issue) throw notFound("Issue not found");
 
-      const maxAttempts = input.lockedDocumentStrategy === "create_new_document" ? 3 : 1;
+      const source = input.attachmentSource;
+      if (source && (source.companyId !== issue.companyId || key !== `attachment-${source.id}`
+        || input.baseRevisionId !== null || input.format !== "markdown")) {
+        throw unprocessable("Invalid attachment document creation intent", { code: "invalid_attachment_creation" });
+      }
+      const maxAttempts = !source && input.lockedDocumentStrategy === "create_new_document" ? 3 : 1;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           return await db.transaction(async (tx) => {
+          if (source) await tx.execute(sql`set local lock_timeout = '1s'`);
           await notifyStatusCardIssueChange(tx, issue.companyId);
           const now = new Date();
           const existing = await tx
@@ -396,6 +405,9 @@ export function documentService(db: Db) {
             explicitSourceTrust: input.sourceTrust,
           });
 
+          if (source && existing) {
+            throw conflict("Attachment document key already exists", { code: "attachment_document_conflict", key });
+          }
           if (existing) {
             if (existing.lockedAt) {
               if (input.lockedDocumentStrategy === "create_new_document") {
@@ -571,6 +583,16 @@ export function documentService(db: Db) {
             throw conflict("Document does not exist yet", { key });
           }
 
+          if (source) {
+            const [currentIssue] = await tx.select({ id: issues.id }).from(issues)
+              .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).for("share");
+            if (!currentIssue) throw notFound("Issue not found");
+            const [attachment] = await tx.select({ id: issueAttachments.id }).from(issueAttachments)
+              .where(and(eq(issueAttachments.id, source.id), eq(issueAttachments.assetId, source.assetId),
+                eq(issueAttachments.companyId, issue.companyId), eq(issueAttachments.issueId, issue.id))).for("share");
+            if (!attachment) throw notFound("Attachment not found");
+          }
+
           await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });
           const [document] = await tx
             .insert(documents)
@@ -621,6 +643,7 @@ export function documentService(db: Db) {
             issueId: issue.id,
             documentId: document.id,
             key,
+            ...(source ? { sourceAttachmentId: source.id } : {}),
             createdAt: now,
             updatedAt: now,
           });
@@ -641,6 +664,7 @@ export function documentService(db: Db) {
               companyId: issue.companyId,
               issueId: issue.id,
               key,
+              ...(source ? { sourceAttachmentId: source.id } : {}),
               title: document.title,
               format: document.format,
               body: document.latestBody,
@@ -660,6 +684,15 @@ export function documentService(db: Db) {
           };
           });
         } catch (error) {
+          if (source) {
+            if (isUniqueViolation(error, "issue_documents_company_issue_key_uq")
+              || isUniqueViolation(error, "issue_documents_company_issue_source_attachment_uq")) {
+              throw conflict("Attachment document already exists", { code: "attachment_document_conflict", key });
+            }
+            if (postgresErrorCode(error) === "55P03") {
+              throw conflict("Attachment document is busy", { code: "attachment_document_busy", key });
+            }
+          }
           if (isUniqueViolation(error, "issue_documents_company_issue_key_uq")) {
             if (input.lockedDocumentStrategy === "create_new_document" && attempt < maxAttempts - 1) {
               continue;
