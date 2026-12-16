@@ -3,7 +3,10 @@ import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections/google-content-retention.js";
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { localOperatorCredential } from "../middleware/local-operator-credential.js";
-import { LOCAL_OPERATOR_SOCKET_PARAM } from "@paperclipai/shared/local-operator-credential";
+import {
+  LOCAL_OPERATOR_SOCKET_PROTOCOL,
+  parseLocalOperatorSocketProtocols,
+} from "@paperclipai/shared/local-operator-constants";
 import { skillAccessService } from "../services/skill-access.js";
 import { createHash } from "node:crypto";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
@@ -52,7 +55,11 @@ interface WsServer {
 const require = createRequire(import.meta.url);
 const { WebSocket, WebSocketServer } = require("ws") as {
   WebSocket: { OPEN: number };
-  WebSocketServer: new (opts: { noServer: boolean; maxPayload: number }) => WsServer;
+  WebSocketServer: new (opts: {
+    noServer: boolean;
+    maxPayload: number;
+    handleProtocols?: (protocols: Set<string>, request: IncomingMessage) => string | false;
+  }) => WsServer;
 };
 
 import { authorizationService, type AuthorizationActor } from "../services/authorization.js";
@@ -143,6 +150,13 @@ function headersFromIncomingMessage(req: IncomingMessage): Headers {
   return headers;
 }
 
+/** The subprotocol to answer with: the page's own first protocol, else the operator marker, never the token. */
+export function selectLocalOperatorSocketProtocol(protocols: Set<string>): string | false {
+  const offered = parseLocalOperatorSocketProtocols([...protocols].join(","));
+  if (offered.others.length) return offered.others[0]!;
+  return offered.offeredMarker ? LOCAL_OPERATOR_SOCKET_PROTOCOL : false;
+}
+
 export async function authorizeUpgrade(
   db: Db,
   req: IncomingMessage,
@@ -159,7 +173,7 @@ export async function authorizeUpgrade(
   if (!token) {
     if (opts.deploymentMode === "local_trusted") {
       const operator = localOperatorCredential();
-      const socketToken = new URL(req.url ?? "/", "http://localhost").searchParams.get(LOCAL_OPERATOR_SOCKET_PARAM);
+      const socketToken = parseLocalOperatorSocketProtocols(req.headers["sec-websocket-protocol"]).token;
       if (operator.required && !operator.hasBrowserToken(socketToken)) return null;
       if (!(await localAgentProcessBoundary().grantsImplicitBoard(req.socket))) return null;
       return {
@@ -268,7 +282,12 @@ export function setupLiveEventsWebSocketServer(
     resolveCloudActor?: (req: IncomingMessage) => Promise<CloudUpgradeActor | null>;
   },
 ) {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 64 * 1024,
+    // Answer the board page's operator marker, never the entry that carries its token.
+    handleProtocols: (protocols) => selectLocalOperatorSocketProtocol(protocols),
+  });
   const redactRunEvent = createLiveRunEventRedactor(db);
   const readActivityIdentity = createActivityToastIdentity(db);
   const cleanupByClient = new Map<WsSocket, () => void>();
