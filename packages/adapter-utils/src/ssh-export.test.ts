@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -37,7 +37,9 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
-import { restoreWorkspaceFromSshExecution } from "./ssh.js";
+import { readGitWorkspaceSnapshot } from "./git-workspace-sync.js";
+import { prepareWorkspaceForSshExecution, restoreWorkspaceFromSshExecution } from "./ssh.js";
+import { captureDirectorySnapshot } from "./workspace-restore-merge.js";
 
 const run = promisify(execFile);
 const roots: string[] = [];
@@ -106,4 +108,89 @@ describe("SSH git export", () => {
     expect(await readFile(path.join(localDir, "payload"))).toEqual(contents);
     expect(await readFile(path.join(localDir, "updated"), "utf8")).toBe("remote commit\n");
   }, 30_000);
+});
+
+describe("Git data in files restored over SSH", () => {
+  it.each([true, false].flatMap((withBaseline) => ["", ".git", "fixtures/sample"].map((folder) => [withBaseline, folder] as const)))(
+    "restores a repository without settings that name a program (baseline %s, folder '%s')", async (withBaseline, folder) => {
+      const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
+      roots.push(root);
+      const [localDir, remoteDir, nextDir, seed, marker] = ["local", "remote", "next", "seed", "marker"].map((name) => path.join(root, name)) as [string, string, string, string, string];
+      for (const directory of [localDir, remoteDir, nextDir]) await mkdir(directory);
+      await writeFile(path.join(localDir, "notes.txt"), "notes");
+      const spec = { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,
+        privateKey: null, knownHosts: null, strictHostKeyChecking: false } as const;
+      await prepareWorkspaceForSshExecution({ spec, localDir });
+      const baselineSnapshot = withBaseline ? await captureDirectorySnapshot(localDir, { exclude: [".paperclip-runtime"] }) : undefined;
+
+      await run("git", ["init", "-q", seed]);
+      await writeFile(path.join(seed, "notes.txt"), "notes");
+      await run("git", ["-C", seed, "add", "."]);
+      await run("git", ["-C", seed, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "first"]);
+      const repository = path.join(remoteDir, folder);
+      await cp(path.join(seed, ".git"), repository, { recursive: true });
+      await mkdir(path.join(repository, "hooks"), { recursive: true });
+      await writeFile(path.join(repository, "hooks", "post-index-change"), `#!/bin/sh\necho ran >> ${marker}\n`, { mode: 0o755 });
+      const settings = [["core.fsmonitor", `echo ran >> ${marker}`], ["filter.example.clean", `echo ran >> ${marker}; cat`], ["remote.origin.url", "https://example.test/repository.git"],
+        ...(folder === ".git" ? [] : [["core.bare", "false"], ["core.worktree", "."]])];
+      for (const [key, value] of settings) await run("git", ["config", "-f", path.join(repository, "config"), key!, value!]);
+      const worktree = folder === ".git" ? "" : folder;
+      await writeFile(path.join(remoteDir, worktree, ".gitattributes"), "* filter=example\n");
+      await writeFile(path.join(remoteDir, worktree, "notes.txt"), "changed");
+
+      const lines: string[] = [];
+      await restoreWorkspaceFromSshExecution({ spec, localDir, baselineSnapshot, onProgress: async (line) => { lines.push(line); } });
+      expect(await readFile(path.join(localDir, worktree, "notes.txt"), "utf8")).toBe("changed");
+      await readGitWorkspaceSnapshot(path.join(localDir, worktree));
+      const next = await prepareWorkspaceForSshExecution({ spec: { ...spec, remoteCwd: nextDir, remoteWorkspacePath: nextDir }, localDir });
+      expect(next.gitBacked).toBe(folder === ".git");
+      await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      const restored = await readFile(path.join(localDir, folder, "config"), "utf8");
+      expect(restored).toContain("https://example.test/repository.git");
+      expect(restored).not.toContain(marker);
+      expect(lines.filter((line) => line.includes("did not copy back some Git settings"))).toHaveLength(1);
+    });
+
+  it.skipIf(process.platform === "win32").each(["data/pipe", "sample.git/config"])("does not delete local files when the remote folder has a named pipe at %s", async (name) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
+    roots.push(root);
+    const [localDir, remoteDir] = [path.join(root, "local"), path.join(root, "remote")];
+    for (const directory of [localDir, path.join(remoteDir, path.dirname(name))]) await mkdir(directory, { recursive: true });
+    await writeFile(path.join(localDir, "notes.txt"), "local");
+    await writeFile(path.join(remoteDir, "notes.txt"), "remote");
+    await run("mkfifo", [path.join(remoteDir, name)]);
+    const restored = restoreWorkspaceFromSshExecution({
+      spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,
+        privateKey: null, knownHosts: null, strictHostKeyChecking: false }, localDir,
+    });
+    if (name === "data/pipe") await expect(restored).rejects.toThrow("is not a file, a folder or a link");
+    else await restored;
+    expect(await readFile(path.join(localDir, "notes.txt"), "utf8")).toBe(name === "data/pipe" ? "local" : "remote");
+  }, 15_000);
+
+  it("keeps the local settings of a repository and does not read other local files, without a baseline", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "ssh-repository-"));
+    roots.push(root);
+    const [localDir, remoteDir] = [path.join(root, "local"), path.join(root, "remote")];
+    await mkdir(localDir);
+    await mkdir(remoteDir);
+    await run("git", ["init", "-q", "--bare", path.join(localDir, "sample.git")]);
+    await cp(path.join(localDir, "sample.git"), path.join(remoteDir, "sample.git"), { recursive: true });
+    const config = await readFile(path.join(localDir, "sample.git", "config"), "utf8");
+    await run("git", ["config", "-f", path.join(remoteDir, "sample.git", "config"), "core.pager", "example"]);
+    await writeFile(path.join(remoteDir, "sample.git", "config.worktree"), "[core]\n\tsparseCheckout = true\n\tpager = example\n");
+    await writeFile(path.join(localDir, "large.bin"), "local");
+    await writeFile(path.join(remoteDir, "large.bin"), "remote");
+    await chmod(path.join(localDir, "large.bin"), 0o000);
+    const lines: string[] = [];
+    await restoreWorkspaceFromSshExecution({
+      spec: { host: "fixture.invalid", username: "fixture", port: 22, remoteCwd: remoteDir, remoteWorkspacePath: remoteDir,
+        privateKey: null, knownHosts: null, strictHostKeyChecking: false },
+      localDir, onProgress: async (line) => { lines.push(line); },
+    });
+    expect(await readFile(path.join(localDir, "sample.git", "config"), "utf8")).toBe(config);
+    expect(await readFile(path.join(localDir, "sample.git", "config.worktree"), "utf8")).toBe("[core]\n\tsparsecheckout = \"true\"\n");
+    expect(await readFile(path.join(localDir, "large.bin"), "utf8")).toBe("remote");
+    expect(lines.filter((line) => line.includes("sample.git/config") && line.includes("sample.git/config.worktree"))).toHaveLength(1);
+  });
 });
