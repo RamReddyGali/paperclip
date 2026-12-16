@@ -314,6 +314,7 @@ import { useIssuePlanDocument } from "../hooks/useIssuePlanDocument";
 import { isOutdatedPlanConfirmation } from "../components/task-chat/interaction-thread-order";
 import { useTaskArtifactArrival } from "../hooks/useTaskArtifactArrival";
 import { IssueRunLedger } from "../components/IssueRunLedger";
+import { ConfirmationContinuationContext, confirmationContinuation } from "../components/ConfirmationContinuationStatus";
 import type { MentionOption } from "../components/MarkdownEditor";
 import {
   ImageGalleryModal,
@@ -1397,6 +1398,7 @@ type IssueDetailChatTabProps = {
   onTryAgainNoLiveExecutionPath?: () => Promise<void> | void;
   tryAgainNoLiveExecutionPathPending?: boolean;
   externalReferences?: MarkdownExternalReferenceMap;
+  authorizationReadError?: boolean;
   emailThreadEnabled?: boolean;
 };
 
@@ -1516,6 +1518,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onTryAgainNoLiveExecutionPath,
   tryAgainNoLiveExecutionPathPending,
   externalReferences,
+  authorizationReadError = false,
 }: IssueDetailChatTabProps) {
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
@@ -1695,6 +1698,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     data: linkedRunHistory,
     isPending: linkedRunsPending,
     isError: linkedRunsError,
+    isPlaceholderData: linkedRunsPlaceholder,
     refetch: refetchLinkedRuns,
   } = useQuery<RunForIssue[] | RecentIssueRunWindow>({
     queryKey: linkedRunsKey,
@@ -2741,6 +2745,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             companyId={companyId}
             issueId={emailThreadEnabled && !issueId.startsWith("chat:") ? issueId : ""}
           >
+          <ConfirmationContinuationContext.Provider value={confirmationContinuation({
+            issueId, companyId, cards: interactions,
+            allowed: !authorizationReadError && !initialHistoryError && !linkedRunsError && !linkedRunsPlaceholder &&
+              liveRunsFetched && !liveRunsError && !isRestoredSavedRead(queryClient, linkedRunsKey) &&
+              !isRestoredSavedRead(queryClient, queryKeys.issues.liveRuns(issueQueryRef)) &&
+              !isRestoredSavedRead(queryClient, queryKeys.issues.interactions(issueQueryRef)),
+            runs: Array.isArray(linkedRunHistory) ? linkedRunHistory : linkedRunHistory?.recentRuns,
+            liveRuns,
+          })}>
           <TaskTranscriptAgents.Provider value={conversationMode ? null : agentMap}>
           <ThreadComponent
             {...(!classicTaskInterfaceEnabled ? {
@@ -2947,6 +2960,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             externalReferences={externalReferences}
           />
           </TaskTranscriptAgents.Provider>
+          </ConfirmationContinuationContext.Provider>
           </EmailThreadProvider>
         </TaskChatScrollNavigation.Provider>
       )}
@@ -9128,6 +9142,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                       </div>
                     )}
                   </>}
+                  authorizationReadError={coreIssueQuery.isError || selectedCompanyId !== issue.companyId}
                   issueBrief={
                     // Suppress the seeded-description bubble for the onboarding first
                     // task: its description is agent instructions, not something the
