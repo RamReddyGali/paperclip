@@ -725,7 +725,7 @@
     "packages/shared/src/types/tailscale.ts": "d02a917945d7779009a2dea4c4b535e9478e0680",
     "packages/shared/src/types/task-workspace.ts": "a23afa13d2cb58dc2eb72692ed28c16ed6fb84fb",
     "packages/shared/src/types/teams-catalog.ts": "632fe75f8e5a4cfc455843c2a1a2daff28a022be",
-    "packages/shared/src/types/tool-access.ts": "8933757caffb7dd4927f7ca55b10c5988750a85a",
+    "packages/shared/src/types/tool-access.ts": "af020b88a60a6237731391a24d8f389a745b0a1b",
     "packages/shared/src/types/user-profile.ts": "1ac26e033a79fab21dc267fd983959814c8b680f",
     "packages/shared/src/types/voice-sessions.ts": "6944cafe39e833cdf906c4ff5107b132d50d85db",
     "packages/shared/src/types/work-product.ts": "26f9129f606a207ce7a218ccef40f96747283086",
