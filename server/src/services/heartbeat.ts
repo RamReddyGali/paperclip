@@ -552,6 +552,7 @@ import {
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
+  isPersonRecoveryWakeup,
   type IssueSnapshot as WakeQueueIssueSnapshot,
   type PostCommitEffect as WakeQueuePostCommitEffect,
   type ReleaseRecoveryBlockedNoticeKind,
@@ -562,7 +563,8 @@ import { taskWatchdogService } from "./task-watchdogs.js";
 
 import {
   evaluateAgentInvokabilityFromDb,
-  DIRECT_NON_INVOKABLE_STATUSES,
+  promoteErroredAgentRecoveryIfInvokable,
+  AUTOMATIC_RUN_NON_INVOKABLE_STATUSES,
 } from "./agent-invokability.js";
 
 
@@ -3562,9 +3564,27 @@ export function heartbeatService(
       } = { current: null };
       try {
         const startedAt = run.startedAt ?? new Date();
+        // Pause Durability: flip to "running" ONLY if the agent is still invokable.
+        // Atomic conditional UPDATE is the sole gate (no read-then-write); 0 rows => abort.
+        const personRequestedRecovery = run.wakeupRequestId
+          ? isPersonRecoveryWakeup(await db
+              .select({
+                requestedByActorType: agentWakeupRequests.requestedByActorType,
+                reason: agentWakeupRequests.reason,
+                payload: agentWakeupRequests.payload,
+              })
+              .from(agentWakeupRequests)
+              .where(eq(agentWakeupRequests.id, run.wakeupRequestId))
+              .then((rows) => rows[0] ?? {}))
+          : false;
+        const recoveryPromotion = personRequestedRecovery
+          ? await timePreparation("execution_start", () =>
+              promoteErroredAgentRecoveryIfInvokable(db, agent))
+          : null;
         // Overlap run-row start persistence with the Pause Durability conditional agent gate
         // (atomic UPDATE on agents; 0 rows => abort). Settle both before throwing or cancelling
-        // so cleanup never races an in-flight write.
+        // so cleanup never races an in-flight write. A person-requested recovery was already
+        // promoted (or refused) under row locks above; its result stands in for the update.
         const [runStartResult, agentStartResult] = await timePreparation("execution_start", () =>
           Promise.allSettled([
             db
@@ -3579,18 +3599,20 @@ export function heartbeatService(
               .where(eq(heartbeatRuns.id, run.id))
               .returning()
               .then((rows) => rows[0] ?? null),
-            db
-              .update(agents)
-              .set({ status: "running", updatedAt: new Date() })
-              .where(
-                and(
-                  eq(agents.id, agent.id),
-                  notInArray(agents.status, [...DIRECT_NON_INVOKABLE_STATUSES]),
-                  eq(agents.lifecycleState, "ready"),
-                ),
-              )
-              .returning()
-              .then((rows) => rows[0] ?? null),
+            recoveryPromotion
+              ? Promise.resolve(recoveryPromotion.agent)
+              : db
+                  .update(agents)
+                  .set({ status: "running", updatedAt: new Date() })
+                  .where(
+                    and(
+                      eq(agents.id, agent.id),
+                      notInArray(agents.status, [...AUTOMATIC_RUN_NON_INVOKABLE_STATUSES]),
+                      eq(agents.lifecycleState, "ready"),
+                    ),
+                  )
+                  .returning()
+                  .then((rows) => rows[0] ?? null),
           ]),
         );
         if (runStartResult.status === "rejected") throw runStartResult.reason;
@@ -3600,11 +3622,14 @@ export function heartbeatService(
 
         if (!runningAgent) {
           logger.warn(
-            { agentId: agent.id, runId: run.id, previousStatus: agent.status },
+            { agentId: agent.id, runId: run.id, previousStatus: agent.status,
+              recoveryReason: recoveryPromotion && !recoveryPromotion.invokability.invokable
+                ? recoveryPromotion.invokability.reason : undefined },
             "execution-start aborted: agent not invokable",
           );
-          const abortReason =
-            "Cancelled: agent not invokable at execution-start";
+          const abortReason = recoveryPromotion && !recoveryPromotion.invokability.invokable
+            ? `Cancelled: agent not invokable at execution-start (${recoveryPromotion.invokability.reason})`
+            : "Cancelled: agent not invokable at execution-start";
           await setRunStatus(run.id, "cancelled", {
             finishedAt: new Date(),
             error: abortReason,
