@@ -640,6 +640,7 @@ async function loadReviewAndInteractionPreLane(
               role: agents.role,
               reportsTo: agents.reportsTo,
               status: agents.status,
+              runtimeConfig: agents.runtimeConfig,
             })
             .from(agents)
             .where(eq(agents.companyId, companyId))
