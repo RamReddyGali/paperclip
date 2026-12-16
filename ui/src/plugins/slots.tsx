@@ -106,6 +106,7 @@ type SlotFilters = {
   entityType?: PluginUiSlotEntityType | null;
   companyId?: string | null;
   enabled?: boolean;
+  select?: (slots: ResolvedPluginSlot[]) => ResolvedPluginSlot[];
 };
 
 type UsePluginSlotsResult = {
@@ -695,8 +696,8 @@ export function usePluginSlots(filters: SlotFilters): UsePluginSlotsResult {
       if (pluginCmp !== 0) return pluginCmp;
       return a.displayName.localeCompare(b.displayName);
     });
-    return rows;
-  }, [data, filters.chatEmbed, filters.entityType, filters.taskSidePanel, slotTypesKey]);
+    return filters.select ? filters.select(rows) : rows;
+  }, [data, filters.chatEmbed, filters.entityType, filters.select, filters.taskSidePanel, slotTypesKey]);
 
   // A replacement surface must not disappear while an unrelated plugin loads.
   const contributions = useMemo(() => {
